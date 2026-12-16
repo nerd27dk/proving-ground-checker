@@ -175,6 +175,10 @@ RUNS_CODE = (
 # What a trial's library and its statements may not hold beside that: the commands that define notation. An answer
 # may keep them. The same lexical rule, on the raw text.
 DEFINES_NOTATION = (("a command that defines notation", W("notation", "infix", "infixl", "infixr", "prefix", "postfix", "binder_predicate")),)
+# What may stand before a block's keyword on its own line: an attribute list, and the modifiers a `section` takes,
+# as `noncomputable section` and `public section` do. Kept to one line, since `\s` would run across a line break and
+# read a keyword on the next line as part of this one.
+BEFORE_BLOCK = r"(?:@\[[^\]\n]*\][ \t]*|(?:noncomputable|public|private|protected|unsafe)[ \t]+)*"
 # A name an answer's file may hold that stands in place of a proof. Lean's judge reads the axiom closure of the
 # target and nothing else of the file, so a file that declares one of these and does not rest on it is accepted, and
 # the declaration then stands in the goal's repository for what a later text wants to say. This is file hygiene and
@@ -186,7 +190,7 @@ DEFINES_NOTATION = (("a command that defines notation", W("notation", "infix", "
 # everywhere in a file it reads (`RUNS_CODE`, "a name that reaches the system or the elaborator"), so a file that
 # holds one is rejected as `runs_code` before this rule could see it, and the rule is off where the screen is off.
 HYGIENE = (
-    ("unused_axiom_declaration", re.compile(r"^[^\S\n]*(?:private\s+|protected\s+)?axiom\s+([^\s:({[]+)", re.M), 1),
+    ("unused_axiom_declaration", re.compile(r"^[^\S\n]*" + BEFORE_BLOCK + r"axiom\s+([^\s:({[]+)", re.M), 1),
     ("unused_sorry", re.compile(W("sorry")), "sorryAx"),
     ("unused_admit", re.compile(W("admit")), "sorryAx"),
     ("unused_native_decide", re.compile(W("native_decide")), "Lean.ofReduceBool"),
@@ -200,8 +204,10 @@ MAX_HYGIENE = 20             # findings a report carries: a file with more has t
 MAX_HYGIENE_EXPORT = 128 << 20
 # The blocks that give a declaration its full name. `namespace A.B` opens two parts, `end` closes the innermost
 # block whatever it is, and a `section` or a `mutual` block names nothing: a declaration inside one keeps the
-# namespace it was already in.
-BLOCK = re.compile(r"^[^\S\n]*(namespace|section|mutual|end)(?![A-Za-z0-9_'.])[ \t]*([A-Za-z0-9_'.]*)")
+# namespace it was already in. A `section` carries its modifier or its attribute on its own line, and the line opens
+# one block either way. Read as no block, the `end` that closes it would close the namespace instead, and every
+# declaration after it would be named wrongly, or the whole file's blocks would go unplaced.
+BLOCK = re.compile(r"^[^\S\n]*%s(namespace|section|mutual|end)(?![A-Za-z0-9_'.])[ \t]*([A-Za-z0-9_'.]*)" % BEFORE_BLOCK)
 # An attribute can install code, and a library can add such attributes faster than a list of bad
 # ones could follow. So an answer may use only the attributes named here, and every other is refused.
 ALLOWED_ATTRIBUTES = frozenset(("simp simps reducible irreducible semireducible instance ext norm_cast push_cast coe refl symm trans congr gcongr mono "
@@ -686,10 +692,79 @@ def export_names(path):
     return out if at else None
 
 
+def string_kind(text, i):
+    """What the literal whose opening quote is at `i` is, read from the prefix written before it: `("raw", n)` for
+    `r"..."` and `r#"..."#`, where `n` is the number of `#` that close it, `("interpolated", 0)` for `s!"..."`,
+    `f!"..."` and `m!"..."`, and `(None, 0)` for a plain string. A prefix that is the end of a longer word is no
+    prefix: `r` in `bar"..."` is part of a name."""
+    hashes, j = 0, i
+    while j and text[j - 1] == "#": hashes += 1; j -= 1
+    letter = lambda k: k > 0 and (text[k - 1].isalnum() or text[k - 1] in "_'")
+    if j and text[j - 1] == "r" and not letter(j - 1): return "raw", hashes
+    if j > 1 and text[j - 1] == "!" and text[j - 2] in "sfm" and not letter(j - 2): return "interpolated", 0
+    return None, 0
+
+
+def char_end(text, i):
+    """The index just past the character literal at `i`, or None when it is not closed: `'a'`, `'\\n'`, `'\\''`."""
+    n, j = len(text), i + 1
+    while j < n and text[j] != "'":
+        j += 2 if text[j] == "\\" else 1
+    return None if j >= n else j + 1
+
+
+def literal_end(text, i):
+    """The index just past the string literal whose opening quote is at `i`, or None when it is not closed. A plain
+    string ends at the next `"` that is not escaped. A raw string has no escapes, so a backslash in it is a
+    backslash, and it ends at a `"` followed by as many `#` as its opening had. An interpolated string ends at a `"`
+    outside its braces, and inside them a `"`, a `'` or a comment opens what it opens in code, which this reads with
+    the same readers: a `"` inside an interpolation is the start of another literal, not the end of this one."""
+    kind, hashes = string_kind(text, i)
+    n, j = len(text), i + 1
+    if kind == "raw":
+        close = '"' + "#" * hashes; k = text.find(close, j)
+        return None if k < 0 else k + len(close)
+    depth = 0
+    while j < n:
+        c = text[j]
+        if kind == "interpolated" and c == "{":
+            depth, j = depth + 1, j + 1
+        elif kind == "interpolated" and depth:
+            if text.startswith("--", j):
+                k = text.find("\n", j); j = n if k < 0 else k
+            elif text.startswith("/-", j):
+                inside = 1; j += 2
+                while j < n and inside:
+                    if text.startswith("/-", j): inside, j = inside + 1, j + 2
+                    elif text.startswith("-/", j): inside, j = inside - 1, j + 2
+                    else: j += 1
+                if inside: return None
+            elif c == "}": depth, j = depth - 1, j + 1
+            elif c == '"':
+                end = literal_end(text, j)
+                if end is None: return None
+                j = end
+            elif c == "'" and j + 2 < n and (text[j + 2] == "'" or text.startswith("\\", j + 1)):
+                end = char_end(text, j)
+                if end is None: return None
+                j = end
+            else: j += 1
+        elif c == "\\":
+            j += 2
+        elif c == '"':
+            return j + 1
+        else:
+            j += 1
+    return None
+
+
 def code_only(text):
     """The text with its comments and its string and character literals blanked to spaces, its line breaks kept, so
-    that a reader of what a file's blocks are sees only what Lean reads as commands. None when a block comment is left
-    open, since then the rest of the text is inside it and its blocks cannot be read.
+    that a reader of what a file's blocks are sees only what Lean reads as commands. None when a block comment or a
+    literal is left open, since then the rest of the text is inside it and its blocks cannot be read.
+
+    A string is read as Lean reads one: a plain string with its escapes, a raw string, which has none, and an
+    interpolated string, whose braces hold code where a `"` opens another literal (`literal_end`).
 
     The rule's own scan of the text is not this: it reads the raw text, comments included, because a word in a comment
     is still a word a reader of the file sees. This is for a reader of structure, where a `namespace` written inside a
@@ -709,16 +784,13 @@ def code_only(text):
             if depth: return None
             out.append(blank(text[i:j])); i = j
         elif text[i] == '"':
-            j = i + 1
-            while j < n and text[j] != '"':
-                j += 2 if text[j] == "\\" else 1
-            if j >= n: return None
-            out.append(blank(text[i:j + 1])); i = j + 1
+            j = literal_end(text, i)
+            if j is None: return None
+            out.append(blank(text[i:j])); i = j
         elif text[i] == "'" and i + 2 < n and (text[i + 2] == "'" or text.startswith("\\", i + 1)):
-            j = i + 1
-            while j < n and text[j] != "'":
-                j += 2 if text[j] == "\\" else 1
-            out.append(blank(text[i:j + 1])); i = j + 1
+            j = char_end(text, i)
+            if j is None: return None
+            out.append(blank(text[i:j])); i = j
         else:
             out.append(text[i]); i += 1
     return "".join(out)
@@ -785,9 +857,12 @@ def hanging(text, names):
 
     A name that is among them is in the target's closure, and Lean's judge refuses it as `illegal_axiom` on its own.
     This is for the rest, which the judge never sees. It decides nothing: whatever it finds, the answer keeps the
-    finding it would have had, and this list is what a reviewer of the text is told."""
+    finding it would have had, and this list is what a reviewer of the text is told.
+
+    A rule names a thing once for each line it stands on: `sorry` written twice on one line is one entry, and the
+    word twice on two lines is two."""
     if names is None: return []
-    per, found, privates = namespaces(text), [], None
+    per, found, privates, seen = namespaces(text), [], None, set()
     for rule, pattern, keep in HYGIENE:
         for m in pattern.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
@@ -800,7 +875,8 @@ def hanging(text, names):
                     if privates is None: privates = set(map(private_name, (n for n in names if n.startswith("_private."))))
                     used = name in privates
             else: name, used = keep, keep in names
-            if used: continue
+            if used or (rule, line, name) in seen: continue
+            seen.add((rule, line, name))
             found.append({"rule": rule, "name": name, "line": line, "text": " ".join(m.group(0).split())[:60]})
     return sorted(found, key=lambda x: x["line"])
 
@@ -1156,8 +1232,16 @@ def build_answer(goal, problem, kind, raw, budget, out, restore=False, screen_co
         # What the text holds that stands in place of a proof and that the target does not rest on. It is read here,
         # where the build's export of the target is at hand, and it changes nothing: `state` is `exported` either way.
         if screen_code:
-            texts = [("the answer's file", raw)] + [("the module %s" % n, t) for n, t in sorted(modules.items())]
-            found = findings([(f, t.decode("utf-8", "replace")) for f, t in texts], exp)
+            # What a trial writes into the goal is the library, the statements and the implication, each read out of
+            # its bundle: `raw` is the implication by now, and `texts` still holds the three. Each text is named by
+            # what it is, so that a line in the report is a line of that text and not of the JSON the three came in.
+            if trial:
+                scanned = [(name, t) for name, t in (("the trial's library", texts["library"]),
+                                                     ("the trial's statements", texts["statements"]),
+                                                     ("the implication", raw)) if t is not None]
+            else:
+                scanned = [("the answer's file", raw)] + [("the module %s" % n, t) for n, t in sorted(modules.items())]
+            found = findings([(f, t.decode("utf-8", "replace")) for f, t in scanned], exp)
             if found: rep["hygiene"] = found
         return dict(rep, state="exported", export_bytes=os.path.getsize(exp), seconds=round(time.time() - t0, 1), log_tail=text[-4000:])
     finally:
