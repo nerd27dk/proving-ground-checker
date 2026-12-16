@@ -6,16 +6,16 @@ those declarations in the answer job's report so that a claim that an answer hol
 text, and so that a reviewer of the file sees an extra declaration. An `unsafe` declaration is not one of them: the
 screen refuses the word before the rule sees the file.
 
-Held to five things: what it finds in a text, that a declaration is looked for by its full name so that a name in a
-namespace cannot stand in for it, how it reads the target's closure from an export — on the format the exporter really
-writes, and on the first lines of a real export kept in `fixtures/export/` — that nothing is claimed when the closure
-cannot be read or is too large to read, and that it finds nothing in the goal's own honest answers. Run it with:
-python3 judge/test_hygiene.py"""
+Held to six things: what it finds in a text, that a declaration is looked for by its full name so that a name in a
+namespace cannot stand in for it, how it reads a text's blocks and its literals as Lean reads them, how it reads the
+target's closure from an export — on the format the exporter really writes, and on the first lines of a real export
+kept in `fixtures/export/` — that nothing is claimed when the closure cannot be read or is too large to read, and that
+it finds nothing in the goal's own honest answers. Run it with: python3 judge/test_hygiene.py"""
 import json, os, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import judge  # noqa: E402
-from judge import HYGIENE, export_names, findings, hanging, screen  # noqa: E402
+from judge import HYGIENE, code_only, export_names, findings, hanging, screen  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 wrong = 0
@@ -117,6 +117,36 @@ CASES = [
     ("namespace A\naxiom spare : True\n/-\nend A\n-/\naxiom other : True\n", {"A.other"}, ["unused_axiom_declaration"]),
     # a block comment left open puts the rest of the file inside it, and then the blocks cannot be read at all
     ("/- nothing closes\nnamespace A\naxiom spare : True\n", {"Bounty.target"}, []),
+    # A `section` may carry a modifier or an attribute on its own line, and Lean closes it with a bare `end`: the
+    # level it takes names nothing. Read as no block, that `end` closed the namespace instead, so inside `namespace A`
+    # the rule named `spare` where Lean's name is `A.spare`, and at the top of a file the blocks could not be placed
+    # at all and nothing in the file was named. `noncomputable section` is the idiom Mathlib files open with.
+    ("noncomputable section\naxiom spare : True\nend\n", {"Bounty.target"}, ["unused_axiom_declaration"]),
+    ("noncomputable section\naxiom spare : True\nend\n", {"spare"}, []),
+    ("namespace A\nnoncomputable section\naxiom spare : True\nend\nend A\n", {"A.spare"}, []),
+    ("namespace A\nnoncomputable section\naxiom spare : True\nend\nend A\n", {"spare", "Bounty.target"},
+     ["unused_axiom_declaration"]),
+    ("public section\naxiom spare : True\nend\n", {"Bounty.target"}, ["unused_axiom_declaration"]),
+    ("namespace A\npublic section\naxiom spare : True\nend\nend A\n", {"A.spare"}, []),
+    ("namespace A\npublic section\naxiom spare : True\nend\nend A\n", {"Bounty.target"},
+     ["unused_axiom_declaration"]),
+    ("@[expose] public section\naxiom spare : True\nend\n", {"Bounty.target"}, ["unused_axiom_declaration"]),
+    # An axiom carries an attribute or a modifier on its own line, and the line still declares it. Read from the
+    # keyword alone, a declaration under `@[simp]` was never seen, and the report lost it without a word.
+    ("@[simp] axiom spare : True\n", {"Bounty.target"}, ["unused_axiom_declaration"]),
+    ("@[simp] axiom spare : True\n", {"spare"}, []),
+    ("namespace A\n@[simp] private axiom spare : True\nend A\n", {"_private.Example.Probe.0.A.spare"}, []),
+    # One line holds one entry for a rule: `sorry` twice on a line is one `sorry`, and it was two before.
+    ("-- sorry and sorry\n", {"Bounty.target"}, ["unused_sorry"]),
+    # A raw string has no escapes, so `r"\\"` is a whole literal. Read as a plain string it never closes, and then no
+    # block of the file is placed and nothing in it is named.
+    ('def s : String := r"\\"\naxiom spare : True\n', {"Bounty.target"}, ["unused_axiom_declaration"]),
+    # An interpolated string ends at a quote outside its braces, and a literal inside them is one literal. Read as a
+    # plain string, the `"` that opens that literal ended the string, and a line of it that begins with `namespace`
+    # opened a namespace: the rule then named `A.spare`, a name Lean never gave this declaration.
+    ('def s : String := s!"{ "x\nnamespace A\ny" }"\naxiom spare : True\n', {"spare"}, []),
+    ('def s : String := s!"{ "x\nnamespace A\ny" }"\naxiom spare : True\n', {"A.spare"},
+     ["unused_axiom_declaration"]),
     # a public name that merely ends in the same part is not the private one
     ("namespace A\nprivate axiom hidden : True\nend A\n", {"B.A.hidden"}, ["unused_axiom_declaration"]),
     # and the mangling of another declaration's private name is not this one either: the module is not in the text, so
@@ -188,5 +218,20 @@ say(findings(one, DEEP) == [], "a read that fails claims nothing, and raises not
 say(findings(one, os.path.join(work, "no-such-export.ndjson")) == [], "an export that is not there claims nothing")
 say(findings([("the answer's file", "theorem t : 2 + 2 = 4 := by decide\n")], DEEP) == [],
     "a text that names no rule does not open the export at all")
+
+# The reader of blocks reads the literals Lean reads. Blanking a literal is what keeps a keyword inside one from
+# opening a block, and a literal it cannot close places no blocks at all rather than place them wrongly.
+say("namespace" not in code_only('def s := r"namespace A"\n'), "a keyword inside a raw string is no block")
+say("namespace" not in code_only('def s := s!"{ "namespace A" }"\n'),
+    "a keyword inside a literal inside an interpolation is no block")
+say(code_only('def s := "abc\n') is None, "a plain string left open places no blocks")
+say(code_only('def s := s!"{ "abc\n') is None, "a literal left open inside an interpolation places no blocks")
+say(code_only('def s := "a\\"b" -- c\nz\n').strip().endswith("z"), "a plain string ends at its last escaped quote")
+
+# A trial is given its texts in a bundle, and the report names a line of a text, not a line of the JSON the three
+# came in. The answer step is where the three are chosen, and this is read there, as other tests read a source line.
+src = open(os.path.join(ROOT, "judge", "judge.py"), encoding="utf-8").read()
+say('"the trial\'s library"' in src and '"the trial\'s statements"' in src and '"the implication"' in src,
+    "a trial's report scans its three texts, not the bundle they came in")
 print("%d wrong" % wrong)
 sys.exit(1 if wrong else 0)
