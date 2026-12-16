@@ -412,17 +412,45 @@ better left out of the report than named wrongly.
 
 The forms read are `namespace A`, `namespace A.B` with either `end B` or `end A.B`, namespaces
 nested one in another, and `section` and `mutual` blocks, which take a level that gives a
-declaration no name. Lean opens one level for each part of a dotted name and an `end` closes one
-level for each part of its own, so `end B` leaves `A` open; a level left open at the end of the
-file is no error, and the declarations under it keep their name. The reader of blocks reads what Lean reads as a
-command: a `namespace` or an `end` written inside a comment or a string literal is not one, though the rule's own scan
-of the text is the raw text, comments included, as the screen's is.
+declaration no name. A `section` may carry a modifier or an attribute on its own line, and the
+line is read as the block it is: `noncomputable section`, `public section`, `private section`,
+`@[expose] public section`. Read as no block, the `end` that closes it closes the namespace
+instead, and every declaration after it is named under a namespace Lean never put it in, or the
+whole file's blocks go unplaced and nothing in the file is named. Lean opens one level for each
+part of a dotted name and an `end` closes one level for each part of its own, so `end B` leaves
+`A` open; a level left open at the end of the file is no error, and the declarations under it keep
+their name.
+
+The reader of blocks reads what Lean reads as a command: a `namespace` or an `end` written inside
+a comment or a string literal is not one, though the rule's own scan of the text is the raw text,
+comments included, as the screen's is. A string is read as Lean reads one: a plain string with its
+escapes, a character literal, a raw string (`r"..."`, `r#"..."#`), which has no escapes, and an
+interpolated string (`s!"..."`, `f!"..."`, `m!"..."`), which ends at a quote outside its braces and
+holds code inside them, where a `"`, a `'` or a comment is read as code's. An axiom carries an
+attribute or a modifier on its own line, as in `@[simp] axiom spare`, and the line declares it.
 
 A `private` declaration is not exported under its own name: Lean mangles it to
 `_private.<module>.<index>.<name>`, and the module is not in the text. So a private declaration
 counts as used when the closure holds a name below `_private.` that ends in its own full name,
 and as unused otherwise. That is the one place the rule matches on an ending rather than on the
 whole name, and it errs toward silence.
+
+For an answer in several files the report covers the answer's file and every module it brings.
+For a trial it covers the trial's library, its statements and its implication, each named for what
+it is, so that a line in the report is a line of that text and not of the JSON the three came in.
+
+**What the rule does not read.** It is lexical, as the screen is, and three things it cannot tell:
+
+- A syntax quotation is not read as one, so a `namespace` or an `end` at the start of a line inside
+  one is read as a block, and a name that follows is named under it.
+- `sorry` and `admit` reach the same constant, `sorryAx`. So the rule cannot tell which of the two
+  the target rested on: a text that uses one of them and holds the other unused is not reported,
+  and the other way round. Both are named where neither is used, and `native_decide` has a
+  constant of its own.
+- A modifier before `section` that is not one of `noncomputable`, `public`, `private`, `protected`
+  and `unsafe` is not read, and neither is an attribute list that does not end on the section's
+  own line. A section opened that way leaves the `end` that closes it closing the namespace
+  instead.
 
 The verdict passes the list on under `answer_job.hygiene`, beside the answer job's other
 measurements, and each field is cut to a length of its own: `rule` to 40 characters, `name` and
